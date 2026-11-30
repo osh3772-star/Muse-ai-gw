@@ -1,0 +1,231 @@
+// gemini.mjs — adapter #1 (implemented): Gemini web, model '4 Neon',
+// reasoning 'high' by default.
+//
+// The contract that matters: the prompt is sent ONLY after the mode has
+// been read, and — if it differed — reset and re-read. If the mode cannot
+// be confirmed, the run ends mode_unconfirmed and nothing is sent. A wrong-model
+// answer filed as a right-model answer is worse than no answer.
+//
+// All page loads run under the daemon's Fetch gate (armFetch) with a
+// Gemini-app host allowlist — the gateway never loads a page unfiltered.
+
+import { GwError } from '../lib/contract.mjs';
+import { pageScript } from '../lib/daemon.mjs';
+import { parseModeLabel, modeSatisfied, menuConfirms, describeMode, MODELS, REASONING } from '../lib/mode.mjs';
+import { treeToMarkdown } from '../lib/dom2md.mjs';
+import * as P from './gemini-page.mjs';
+
+export const GEMINI_CFG = {
+  appUrl: 'https://gemini.google.com/app',
+  pillSel: ['bard-mode-switcher button', '[data-test-id="bard-mode-switcher"] button', 'button[aria-label*="모드"]', 'button[aria-label*="mode" i]'],
+  editorSel: ['rich-textarea [contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"]'],
+  sendSel: ['button[aria-label*="보내기"]', 'button[aria-label*="Send"]', 'button.send-button'],
+  stopSel: ['button[aria-label*="중지"]', 'button[aria-label*="Stop"]', 'button[aria-label*="답변 중지"]'],
+  responseSel: ['model-response', 'message-content.model-response-text', '.model-response-text', 'structured-content-container'],
+  menuRowSel: ['[role="menuitem"]', '[role="option"]', '[role="menuitemradio"]', 'mat-option', '.mat-mdc-option'],
+  reasoningTriggerTexts: ['사고 수준', 'Thinking level', 'Reasoning'],
+  consent: {
+    bannerSel: ['section.gem-banner-container', 'gem-banner', '[data-test-id="gem-banner"]'],
+    accept: ['확인', '동의', '확인했습니다', 'OK', 'Agree', 'Got it'],
+  },
+  menuMs: 2500,
+  appWaitMs: 20000,
+  sendMs: 10000,
+  modeAttempts: 3,
+  chunk: 1800,
+  // Fetch gate allowlist for the Gemini app (exact host or subdomain).
+  fetchAllowHosts: ['gemini.google.com', 'google.com', 'gstatic.com', 'googleapis.com', 'googleusercontent.com'],
+};
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function ev(ctx, fn, arg, timeoutMs = 30000) {
+  const body = `return await page.evaluate(${fn.toString()}, ${JSON.stringify(arg)});`;
+  return ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, body), { timeoutMs });
+}
+
+async function gotoApp(ctx) {
+  const allow = JSON.stringify(GEMINI_CFG.fetchAllowHosts);
+  const body = `
+    page.armFetch((req) => {
+      try {
+        const u = new URL(req.url);
+        if (u.protocol === 'data:' || u.protocol === 'blob:') return 'continue';
+        const h = u.hostname;
+        const ok = ${allow}.some(x => h === x || h.endsWith('.' + x));
+        if (!ok) return 'fail';
+        if ((req.resourceType === 'Image' || req.resourceType === 'Media') && !h.endsWith('gstatic.com')) return 'fail';
+        return 'continue';
+      } catch { return 'fail'; }
+    }, 'fail');
+    await page.goto(${JSON.stringify(GEMINI_CFG.appUrl)});
+    return { url: await page.evaluate(() => location.href) };
+  `;
+  return ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, body), { timeoutMs: 45000 });
+}
+
+async function probe(ctx) { return ev(ctx, P.gwProbe, GEMINI_CFG); }
+
+export const gemini = {
+  id: 'gemini',
+  state: 'implemented',
+
+  async checkAuth(ctx) {
+    await gotoApp(ctx);
+    const deadline = Date.now() + GEMINI_CFG.appWaitMs;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = await probe(ctx);
+      if (last.isErrorPage) {
+        // chrome-error:// (ERR_TUNNEL_CONNECTION_FAILED, DNS, ...) is a
+        // network-layer failure, not an app state — classify it unreachable so
+        // the caller fixes the tunnel/proxy instead of debugging the app.
+        throw new GwError('unreachable', 'page_unreachable', {
+          url: last.url, next_action: 'check_network_or_proxy',
+        });
+      }
+      if (last.editorPresent) { ctx.probe = last; return; }
+      if (last.loginFormPresent) break;
+      await sleep(700);
+    }
+    if (last && last.loginFormPresent) {
+      throw new GwError('auth_required', 'login_required', {
+        url: last.url,
+        next_action: 'vault-login',
+        hint: 'persistent Ultra profile has no live Google session — run meta-muse-ultra/vault-login.mjs (agent-vault item google-osh3772) against gemini.google.com, then retry',
+      });
+    }
+    throw new GwError('script_failed', 'app_not_ready', { probe: last });
+  },
+
+  async ensureModelAndReasoning(ctx) {
+    let consent = null;
+    try {
+      const c = await ev(ctx, P.gwClickConsent, GEMINI_CFG);
+      if (c && c.found) consent = c;
+    } catch { /* consent handling is best-effort; mode read will surface blockers */ }
+    let attempts = 0;
+    let lastSeen = null;
+    let lastOptions = [];
+    while (attempts <= GEMINI_CFG.modeAttempts) {
+      const pr = await probe(ctx);
+      const seen = parseModeLabel(pr.pillText || pr.pillAria || '');
+      lastSeen = seen;
+      if (modeSatisfied(seen, [], ctx.want)) {
+        return { attempts, describe: describeMode(seen), consent };
+      }
+      const menu = await ev(ctx, P.gwOpenModeMenu, GEMINI_CFG, 20000);
+      if (!menu.opened) {
+        throw new GwError('mode_unconfirmed', pr.pillText === null ? 'mode_button_missing' : 'mode_menu_not_opened', {
+          seen: pr, banner: pr.banner, consent,
+        });
+      }
+      const rows = [...(menu.rows || []), ...(menu.subRows || [])];
+      lastOptions = rows.map(r => r.text);
+      if (modeSatisfied(seen, rows, ctx.want)) {
+        return { attempts, describe: describeMode(seen), consent };
+      }
+      if (attempts === GEMINI_CFG.modeAttempts) break;
+      const conf = menuConfirms(rows, ctx.want);
+      if (!conf.model && ctx.want.model) {
+        const tokens = [...MODELS[ctx.want.model].tokens].sort((a, b) => /\d/.test(b) - /\d/.test(a));
+        await ev(ctx, P.gwPickRow, { cfg: GEMINI_CFG, tokens });
+        const menu2 = await ev(ctx, P.gwOpenModeMenu, GEMINI_CFG, 20000);
+        rows.splice(0, rows.length, ...(menu2.rows || []), ...(menu2.subRows || []));
+      }
+      const conf2 = menuConfirms(rows, ctx.want);
+      if (!conf2.reasoning && ctx.want.reasoning) {
+        await ev(ctx, P.gwPickRow, { cfg: GEMINI_CFG, tokens: REASONING[ctx.want.reasoning].tokens });
+      }
+      attempts++;
+      await sleep(400);
+    }
+    throw new GwError('mode_unconfirmed', 'mode_not_applied', {
+      seen: lastSeen, options: lastOptions, consent,
+    });
+  },
+
+  async submitPrompt(ctx) {
+    const before = await ev(ctx, P.gwSendState, GEMINI_CFG);
+    const focused = await ev(ctx, P.gwFocusEditor, GEMINI_CFG);
+    if (!focused) throw new GwError('script_failed', 'editor_not_found');
+    const insertBody = (chunks) => `
+      for (const ch of ${JSON.stringify(chunks)}) {
+        await page.cdp('Input.insertText', { text: ch });
+      }
+      return true;
+    `;
+    const chunks = [];
+    for (let i = 0; i < ctx.prompt.length; i += GEMINI_CFG.chunk) chunks.push(ctx.prompt.slice(i, i + GEMINI_CFG.chunk));
+    await ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, insertBody(chunks)), { timeoutMs: 30000 });
+    const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const verify = async () => {
+      const got = norm(await ev(ctx, P.gwEditorText, GEMINI_CFG));
+      const want = norm(ctx.prompt);
+      const ratio = want.length ? got.length / want.length : 1;
+      return ratio >= 0.97 && ratio <= 1.03 && got.slice(-30) === want.slice(-30);
+    };
+    if (!(await verify())) {
+      // One full re-insert after clearing; a second mismatch aborts WITHOUT
+      // sending — a corrupted prompt must never reach the model.
+      await ev(ctx, function gwClearEditor(cfg) {
+        const ed = cfg.editorSel.map(s => document.querySelector(s)).find(Boolean);
+        if (!ed) return false;
+        ed.focus();
+        const sel = window.getSelection();
+        if (sel) { sel.selectAllChildren(ed); }
+        document.execCommand('delete');
+        return true;
+      }, GEMINI_CFG);
+      await ev(ctx, P.gwFocusEditor, GEMINI_CFG);
+      await ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, insertBody(chunks)), { timeoutMs: 30000 });
+      if (!(await verify())) throw new GwError('script_failed', 'prompt_insert_mismatch');
+    }
+    const clicked = await ev(ctx, P.gwClickSend, GEMINI_CFG);
+    if (!clicked) {
+      await ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, `await page.press('Enter'); return true;`));
+    }
+    const deadline = Date.now() + GEMINI_CFG.sendMs;
+    while (Date.now() < deadline) {
+      const st = await ev(ctx, P.gwSendState, GEMINI_CFG);
+      if (st.turns > before.turns || st.stopVisible || (before.editorText && norm(st.editorText) === '')) {
+        return { beforeTurns: before.turns };
+      }
+      await sleep(400);
+    }
+    // Never re-send: a duplicate question corrupts the conversation record.
+    throw new GwError('script_failed', 'send_not_observed');
+  },
+
+  async waitForCompletion(ctx, submitted) {
+    const deadline = Date.now() + ctx.timeoutMs;
+    let lastLen = -1;
+    let stableSince = null;
+    let samples = 0;
+    let lastState = null;
+    while (Date.now() < deadline) {
+      const st = await ev(ctx, P.gwSendState, GEMINI_CFG);
+      lastState = st;
+      samples++;
+      if (st.lastLen !== lastLen) { lastLen = st.lastLen; stableSince = Date.now(); }
+      if (!st.stopVisible && st.lastLen > 0 && stableSince && Date.now() - stableSince >= ctx.stableMs && samples >= 3) {
+        return { turns: st.turns, lastLen: st.lastLen };
+      }
+      await sleep(ctx.pollMs);
+    }
+    let partialText = null;
+    try {
+      const tree = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
+      partialText = tree ? treeToMarkdown(tree) : null;
+    } catch { /* partial is best-effort */ }
+    throw new GwError('timeout', 'completion_timeout', {
+      partialText, turns: lastState ? lastState.turns : null, lastLen,
+    });
+  },
+
+  async extractMarkdown(ctx) {
+    const tree = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
+    if (!tree) throw new GwError('empty_response', 'no_response_element');
+    return treeToMarkdown(tree);
+  },
+};

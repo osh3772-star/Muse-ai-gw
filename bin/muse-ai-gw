@@ -1,0 +1,10 @@
+#!/bin/sh
+# muse-ai-gw launcher — finds node even when it is not on PATH.
+set -e
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "$MUSE_AI_GW_NODE" ]; then NODE=$MUSE_AI_GW_NODE;
+elif command -v node >/dev/null 2>&1; then NODE=node;
+elif [ -x /usr/local/bin/node ]; then NODE=/usr/local/bin/node;
+elif [ -x "$HOME/.local/bin/node" ]; then NODE=$HOME/.local/bin/node;
+else echo "%%GW%% status=fail code=unreachable reason=node_not_found" >&2; exit 1; fi
+exec "$NODE" "$DIR/muse-ai-gw.mjs" "$@"
