@@ -135,12 +135,35 @@ export function gwSendState(cfg) {
 
 export function gwSerializeLast(cfg) {
   const SKIP = { SCRIPT: 1, STYLE: 1, BUTTON: 1, SVG: 1, INPUT: 1, TEXTAREA: 1, SELECT: 1, NOSCRIPT: 1 };
+  const LANG_ALIASES = { python: 'python', javascript: 'javascript', typescript: 'typescript', 'c++': 'cpp', 'c#': 'csharp', shell: 'bash', bash: 'bash', json: 'json', html: 'html', css: 'css', java: 'java', go: 'go', rust: 'rust', sql: 'sql' };
   function ser(node) {
     if (node.nodeType === 3) return { tag: '#text', text: node.nodeValue || '' };
     if (node.nodeType !== 1) return null;
     const tag = node.tagName;
     if (SKIP[tag]) return null;
     const out = { tag, children: [] };
+    // <code-block> custom element (2026-12-01, adopted from
+    // pickle-ai-gw's extract fix): Gemini renders code answers as a
+    // <code-block> element wrapping a decoration header (the language
+    // label) and a <pre>. Mark it as a code block node so dom2md
+    // emits a fence with the language — flattened through the generic
+    // path it came out as a stray label line plus inline code.
+    if (tag.includes('-')) {
+      const pre = node.querySelector('pre');
+      if (pre) {
+        let lang = '';
+        const codeEl = pre.querySelector('code');
+        const m = /language-([\w+-]+)/.exec(codeEl ? (codeEl.className || '') : '');
+        if (m) lang = m[1].toLowerCase();
+        if (!lang) {
+          const label = node.querySelector('.code-block-decoration span, .code-block-decoration');
+          const lt = label ? (label.textContent || '').trim().toLowerCase() : '';
+          if (lt && lt in LANG_ALIASES) lang = LANG_ALIASES[lt];
+        }
+        out.codeBlock = { lang, text: (pre.textContent || '').replace(/\n$/, '') };
+        return out;
+      }
+    }
     if (tag === 'A' && node.getAttribute('href')) out.attrs = { href: node.getAttribute('href') };
     for (let i = 0; i < node.childNodes.length; i++) {
       const c = ser(node.childNodes[i]);
@@ -148,10 +171,22 @@ export function gwSerializeLast(cfg) {
     }
     return out;
   }
+  // Containment guard (same adoption): the fallback response
+  // selectors also match date chips and templates that carry
+  // .markdown / message-content classes. Only an element that IS a
+  // <model-response> or sits inside one is an answer; the rest are
+  // counted as `outside` and skipped, never silently filed as a reply.
   let resp = [];
-  for (const s of cfg.responseSel) { const els = document.querySelectorAll(s); if (els.length) { resp = els; break; } }
-  if (!resp.length) return null;
-  return ser(resp[resp.length - 1]);
+  let outside = 0;
+  for (const s of cfg.responseSel) {
+    const els = [...document.querySelectorAll(s)];
+    if (!els.length) continue;
+    const ok = els.filter(el => el.tagName === 'MODEL-RESPONSE' || el.closest('model-response'));
+    outside += els.length - ok.length;
+    if (ok.length) { resp = ok; break; }
+  }
+  if (!resp.length) return { tree: null, outside };
+  return { tree: ser(resp[resp.length - 1]), outside };
 }
 
 export function gwClickSend(cfg) {

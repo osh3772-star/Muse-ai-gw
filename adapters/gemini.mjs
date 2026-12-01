@@ -13,6 +13,7 @@ import { GwError } from '../lib/contract.mjs';
 import { pageScript } from '../lib/daemon.mjs';
 import { parseModeLabel, modeSatisfied, menuConfirms, describeMode, MODELS, REASONING } from '../lib/mode.mjs';
 import { treeToMarkdown } from '../lib/dom2md.mjs';
+import { answerSanity } from '../lib/answer.mjs';
 import * as P from './gemini-page.mjs';
 
 export const GEMINI_CFG = {
@@ -155,8 +156,13 @@ export const gemini = {
       }
       return true;
     `;
+    // Chunk by code POINT, not UTF-16 code unit (2026-12-01, adopted
+    // from pickle-ai-gw P5): String.slice() can split a surrogate pair
+    // at a chunk boundary and the editor receives U+FFFD in place of
+    // an emoji. Array.from iterates code points, so pairs stay whole.
+    const cps = Array.from(ctx.prompt);
     const chunks = [];
-    for (let i = 0; i < ctx.prompt.length; i += GEMINI_CFG.chunk) chunks.push(ctx.prompt.slice(i, i + GEMINI_CFG.chunk));
+    for (let i = 0; i < cps.length; i += GEMINI_CFG.chunk) chunks.push(cps.slice(i, i + GEMINI_CFG.chunk).join(''));
     await ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, insertBody(chunks)), { timeoutMs: 30000 });
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
     const verify = async () => {
@@ -181,6 +187,22 @@ export const gemini = {
       await ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, insertBody(chunks)), { timeoutMs: 30000 });
       if (!(await verify())) throw new GwError('script_failed', 'prompt_insert_mismatch');
     }
+    // Settle before sending (2026-12-01, adopted from pickle-ai-gw
+    // P3): the composer can still be applying the last chunk when the
+    // verify read passes, and a send click into a settling editor is
+    // swallowed. Wait until the editor length is unchanged across two
+    // 250ms samples (max ~2s), then send.
+    {
+      let prevLen = -1;
+      const settleDeadline = Date.now() + 2000;
+      while (Date.now() < settleDeadline) {
+        const t = await ev(ctx, P.gwEditorText, GEMINI_CFG);
+        const len = (t || '').length;
+        if (len === prevLen && len > 0) break;
+        prevLen = len;
+        await sleep(250);
+      }
+    }
     const clicked = await ev(ctx, P.gwClickSend, GEMINI_CFG);
     if (!clicked) {
       await ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, `await page.press('Enter'); return true;`));
@@ -199,7 +221,17 @@ export const gemini = {
 
   async waitForCompletion(ctx, submitted) {
     const deadline = Date.now() + ctx.timeoutMs;
+    // Dropped-send early exit (2026-12-01, adopted from pickle-ai-gw
+    // P4): when NOTHING has appeared — no new turn beyond the one the
+    // submit counted, no answer text, no stop button — for a third of
+    // the budget (clamped 8-20s), the app dropped the send and waiting
+    // out the full timeout only burns the caller's time. The verdict
+    // names it (reason=response_timeout, dropped=1). Any sign of life
+    // — a new turn, growing text, the stop button — disables it.
+    const droppedMs = Math.min(20000, Math.max(8000, Math.floor(ctx.timeoutMs / 3)));
     let lastLen = -1;
+    let lastTurns = -1;
+    let lastChangeAt = Date.now();
     let stableSince = null;
     let samples = 0;
     let lastState = null;
@@ -207,16 +239,25 @@ export const gemini = {
       const st = await ev(ctx, P.gwSendState, GEMINI_CFG);
       lastState = st;
       samples++;
+      if (st.lastLen !== lastLen || st.turns !== lastTurns) lastChangeAt = Date.now();
       if (st.lastLen !== lastLen) { lastLen = st.lastLen; stableSince = Date.now(); }
+      lastTurns = st.turns;
       if (!st.stopVisible && st.lastLen > 0 && stableSince && Date.now() - stableSince >= ctx.stableMs && samples >= 3) {
         return { turns: st.turns, lastLen: st.lastLen };
+      }
+      const beforeTurns = submitted && typeof submitted.beforeTurns === 'number' ? submitted.beforeTurns : null;
+      if (beforeTurns !== null && st.turns <= beforeTurns && st.lastLen === 0 && !st.stopVisible
+          && Date.now() - lastChangeAt >= droppedMs) {
+        throw new GwError('timeout', 'response_timeout', {
+          dropped: 1, turns: st.turns, lastLen: st.lastLen, partialText: null,
+        });
       }
       await sleep(ctx.pollMs);
     }
     let partialText = null;
     try {
-      const tree = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
-      partialText = tree ? treeToMarkdown(tree) : null;
+      const r = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
+      partialText = r && r.tree ? treeToMarkdown(r.tree) : null;
     } catch { /* partial is best-effort */ }
     throw new GwError('timeout', 'completion_timeout', {
       partialText, turns: lastState ? lastState.turns : null, lastLen,
@@ -224,8 +265,17 @@ export const gemini = {
   },
 
   async extractMarkdown(ctx) {
-    const tree = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
-    if (!tree) throw new GwError('empty_response', 'no_response_element');
-    return treeToMarkdown(tree);
+    const r = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
+    if (!r || !r.tree) {
+      throw new GwError('empty_response', 'no_response_element', { outside: r ? r.outside : undefined });
+    }
+    const md = treeToMarkdown(r.tree);
+    // Answer sanity (2026-12-01, adopted from pickle-ai-gw extract
+    // guards): an app error card, the prompt echoed back, or a UI
+    // label scraped as the "answer" must fail here — filed as a
+    // successful answer, it poisons every downstream consumer.
+    const bad = answerSanity(md, ctx.prompt);
+    if (bad) throw new GwError('empty_response', bad, { chars: md.length });
+    return md;
   },
 };

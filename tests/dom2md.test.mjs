@@ -26,6 +26,14 @@ test('code fence keeps raw newlines', () => {
   assert.equal(treeToMarkdown(tree), '```\na\nb\n```');
 });
 
+test('code-block component node fences with its language', () => {
+  const tree = el('DIV', [
+    el('P', [t('예제:')]),
+    { tag: 'CODE-BLOCK', children: [], codeBlock: { lang: 'python', text: 'print(1)\nprint(2)' } },
+  ]);
+  assert.equal(treeToMarkdown(tree), '예제:\n\n```python\nprint(1)\nprint(2)\n```');
+});
+
 test('table with header separator and pipe escape', () => {
   const tree = el('TABLE', [
     el('TR', [el('TH', [t('A')]), el('TH', [t('B')])]),
