@@ -56,9 +56,9 @@ test('buttons and scripts are skipped', () => {
 });
 
 // Minimal fake DOM for the page-side serializer source.
-function fakeEl(tag, children = [], attrs = {}) {
+function fakeEl(tag, children = [], attrs = {}, className = '') {
   return {
-    nodeType: 1, tagName: tag, childNodes: children,
+    nodeType: 1, tagName: tag, childNodes: children, className,
     getAttribute: (k) => (k in attrs ? attrs[k] : null),
   };
 }
@@ -72,4 +72,13 @@ test('serialize fn round-trips through treeToMarkdown', () => {
   ]);
   const tree = fn(dom);
   assert.equal(treeToMarkdown(tree), '안녕 **세계**');
+});
+
+test('serializer skips the visually-hidden response label', () => {
+  const fn = new Function(`${SERIALIZE_FN_SRC}; return gwSerialize;`)();
+  const dom = fakeEl('DIV', [
+    fakeEl('H6', [fakeText('Gemini의 응답')], {}, 'cdk-visually-hidden screen-reader-model-response-label'),
+    fakeEl('P', [fakeText('실제 답변')]),
+  ]);
+  assert.equal(treeToMarkdown(fn(dom)), '실제 답변');
 });

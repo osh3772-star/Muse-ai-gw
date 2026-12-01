@@ -51,7 +51,16 @@ export function gwClickConsent(cfg) {
 }
 
 export async function gwOpenModeMenu(cfg) {
-  const pill = cfg.pillSel.map(s => document.querySelector(s)).find(Boolean);
+  // The redesigned pill renders a beat after the editor (measured
+  // 2026-12-01: editor first, pill later) — poll for it instead of
+  // declaring mode_button_missing on the first look.
+  let pill = null;
+  const pillDeadline = Date.now() + 10000;
+  while (Date.now() < pillDeadline) {
+    pill = cfg.pillSel.map(s => document.querySelector(s)).find(Boolean);
+    if (pill) break;
+    await new Promise(r => setTimeout(r, 250));
+  }
   if (!pill) return { opened: false, reason: 'mode_button_missing', rows: [], subRows: [] };
   pill.click();
   const deadline = Date.now() + cfg.menuMs;
@@ -141,6 +150,14 @@ export function gwSerializeLast(cfg) {
     if (node.nodeType !== 1) return null;
     const tag = node.tagName;
     if (SKIP[tag]) return null;
+    // Screen-reader-only subtrees (2026-12-01, measured live): the
+    // response carries an H6.cdk-visually-hidden announcer label
+    // ("Gemini의 응답") that serialized as a junk prefix glued to
+    // the answer text. What a sighted reader never sees is not part
+    // of the answer. (Class-token check, not a regex: no escapes to
+    // get wrong.)
+    const cls = String(node.className || '').split(' ');
+    if (cls.includes('cdk-visually-hidden') || cls.includes('visually-hidden') || cls.includes('sr-only')) return null;
     const out = { tag, children: [] };
     // <code-block> custom element (2026-12-01, adopted from
     // pickle-ai-gw's extract fix): Gemini renders code answers as a

@@ -18,7 +18,7 @@ import * as P from './gemini-page.mjs';
 
 export const GEMINI_CFG = {
   appUrl: 'https://gemini.google.com/app',
-  pillSel: ['bard-mode-switcher button', '[data-test-id="bard-mode-switcher"] button', 'button[aria-label*="모드"]', 'button[aria-label*="mode" i]'],
+  pillSel: ['[data-test-id="bard-mode-menu-button"]', 'bard-mode-switcher button', '[data-test-id="bard-mode-switcher"] button', 'button[aria-label*="모드"]', 'button[aria-label*="mode" i]'],
   editorSel: ['rich-textarea [contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"]'],
   sendSel: ['button[aria-label*="보내기"]', 'button[aria-label*="Send"]', 'button.send-button'],
   stopSel: ['button[aria-label*="중지"]', 'button[aria-label*="Stop"]', 'button[aria-label*="답변 중지"]'],
