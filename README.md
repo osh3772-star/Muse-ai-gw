@@ -70,6 +70,7 @@ cd ~/workspace/muse-ai-gw
 | `unreachable` | 데몬 없음·연결 끊김·페이지 도달 불가 | start_daemon / check_network_or_proxy | 1 |
 | `script_failed` | 페이지 스크립트/어댑터 실패 | inspect_detail | 1 |
 | `empty_response` | 응답은 있으나 본문이 빔 | retry | 1 |
+| `app_error` | 앱이 자기 오류 카드를 답변으로 반환 (답변 미수신 — 같은 질문을 새 대화로 최대 2회 자동 재질문한 뒤의 최종 실패) | retry | 1 |
 | `daemon_incompat` | 데몬은 up이나 표면이 계약과 다름 | align_daemon_contract | 1 |
 | `internal_error` | 분류되지 않은 오류 | inspect_detail | 1 |
 

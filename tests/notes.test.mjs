@@ -68,6 +68,13 @@ test('findReusable returns the newest matching note', () => {
   assert.equal(hit.body, 'new');
 });
 
+test('findReusable never serves a note whose body is an app error card', () => {
+  const v = vault();
+  saveNote(v, { ...ASK, body: '오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?' }, T0);
+  const hit = findReusable(v, { provider: 'gemini', model: '4-neon', reasoning: 'high', prompt: ASK.prompt }, new Date(T0.getTime() + 60e3));
+  assert.equal(hit, null);
+});
+
 test('searchNotes matches prompt and body text, case-insensitively', () => {
   const v = vault();
   saveNote(v, ASK, T0);

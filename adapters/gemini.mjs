@@ -13,7 +13,7 @@ import { GwError } from '../lib/contract.mjs';
 import { pageScript } from '../lib/daemon.mjs';
 import { parseModeLabel, modeSatisfied, menuConfirms, effectiveSeen, describeMode, MODELS, REASONING } from '../lib/mode.mjs';
 import { treeToMarkdown } from '../lib/dom2md.mjs';
-import { answerSanity } from '../lib/answer.mjs';
+import { answerSanity, extractPlausible } from '../lib/answer.mjs';
 import * as P from './gemini-page.mjs';
 
 export const GEMINI_CFG = {
@@ -32,7 +32,15 @@ export const GEMINI_CFG = {
   menuMs: 4000,
   pillWaitMs: 30000,
   appWaitMs: 20000,
-  sendMs: 10000,
+  gotoRetries: 2,
+  gotoReadyPollMs: 8000,
+  // Send-observation window: how long submitPrompt watches for the
+  // turn to register before declaring send_not_observed (it never
+  // re-sends either way). 10s proved too tight on a slow app day
+  // (2026-12-02: short asks took 50-100s end-to-end and a long-prompt
+  // send registered nothing inside 10s); 30s is observation only —
+  // the no-duplicate-send rule is unchanged.
+  sendMs: 30000,
   modeAttempts: 3,
   chunk: 1800,
   // Fetch gate allowlist for the Gemini app (exact host or subdomain).
@@ -53,7 +61,7 @@ function ev(ctx, fn, arg, timeoutMs = 30000) {
   return ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, body), { timeoutMs });
 }
 
-async function gotoApp(ctx) {
+async function gotoAppOnce(ctx) {
   const allow = JSON.stringify(GEMINI_CFG.fetchAllowHosts);
   const body = `
     page.armFetch((req) => {
@@ -71,6 +79,45 @@ async function gotoApp(ctx) {
     return { url: await page.evaluate(() => location.href) };
   `;
   return ctx.daemon.runJson(pageScript(ctx.space, ctx.pageLabel, body), { timeoutMs: 45000 });
+}
+
+function isLoadTimeout(e) {
+  const hay = `${(e && e.message) || ''} ${JSON.stringify((e && e.detail) || {})}`;
+  return /load timeout/i.test(hay);
+}
+
+// The daemon's page.goto waits only 15s for the load event and then
+// throws — but Page.navigate was already issued, and under the Fetch
+// gate the app's load event routinely lands later than that while the
+// page itself becomes usable (measured live 2026-12-02: an ask died
+// at exactly 15s on a healthy app). A load timeout is therefore not
+// fatal here: first poll whether the app arrived anyway (editor,
+// login form, or a chrome-error page checkAuth can classify); only
+// if it did not, re-navigate — up to gotoRetries extra times. Any
+// other goto failure (invalid selector, daemon errors) propagates
+// unchanged.
+async function gotoApp(ctx) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= GEMINI_CFG.gotoRetries; attempt++) {
+    try {
+      return await gotoAppOnce(ctx);
+    } catch (e) {
+      if (!isLoadTimeout(e)) throw e;
+      lastErr = e;
+      const deadline = Date.now() + GEMINI_CFG.gotoReadyPollMs;
+      while (Date.now() < deadline) {
+        let pr = null;
+        try { pr = await probe(ctx); } catch { /* page mid-navigation; keep polling */ }
+        if (pr && (pr.editorPresent || pr.loginFormPresent || pr.isErrorPage)) {
+          ctx.probe = pr;
+          return { url: pr.url, loadTimeoutRecovered: true };
+        }
+        await sleep(700);
+      }
+      if (attempt < GEMINI_CFG.gotoRetries) await sleep(1000);
+    }
+  }
+  throw lastErr;
 }
 
 async function probe(ctx) { return ev(ctx, P.gwProbe, GEMINI_CFG); }
@@ -298,7 +345,7 @@ export const gemini = {
     });
   },
 
-  async extractMarkdown(ctx) {
+  async extractMarkdown(ctx, done) {
     const r = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
     if (!r || !r.tree) {
       throw new GwError('empty_response', 'no_response_element', { outside: r ? r.outside : undefined });
@@ -309,7 +356,22 @@ export const gemini = {
     // label scraped as the "answer" must fail here — filed as a
     // successful answer, it poisons every downstream consumer.
     const bad = answerSanity(md, ctx.prompt);
+    if (bad === 'app_error_text') {
+      // The app itself reported failure and that card was captured as
+      // the response. Its own status (app_error), not empty_response:
+      // the CLI re-asks in a fresh conversation for this one, because
+      // no answer was ever delivered — distinct from re-sending after
+      // a successful send, which stays forbidden.
+      throw new GwError('app_error', bad, { chars: md.length });
+    }
     if (bad) throw new GwError('empty_response', bad, { chars: md.length });
+    // A capture drastically shorter than the response length the
+    // completion wait observed is a fragment, not an answer
+    // (2026-12-02: a 148-byte tail filed as ok).
+    const implausible = extractPlausible(md, done && done.lastLen);
+    if (implausible) {
+      throw new GwError('empty_response', implausible, { chars: md.length, observed: done ? done.lastLen : null });
+    }
     return md;
   },
 };

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answerSanity } from '../lib/answer.mjs';
+import { answerSanity, extractPlausible } from '../lib/answer.mjs';
 
 test('a plausible answer passes, including a short one', () => {
   assert.equal(answerSanity('서울의 인구는 약 940만 명이다.', '서울 인구 알려줘'), null);
@@ -30,4 +30,17 @@ test('a body with no letter or digit is an empty shell', () => {
 test('an error phrase inside a long real answer does not trip the guard', () => {
   const long = '이 API는 실패 시 "something went wrong" 메시지를 반환한다. ' + '설명 '.repeat(80);
   assert.equal(answerSanity(long, 'q'), null);
+});
+
+test('the error cards the app actually serves are refused (2026-12-02 live strings)', () => {
+  assert.equal(answerSanity('오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?', '질문'), 'app_error_text');
+  assert.equal(answerSanity('요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?', '질문'), 'app_error_text');
+});
+
+test('extractPlausible flags a fragment of an observed long answer', () => {
+  assert.equal(extractPlausible('x'.repeat(148), 6000), 'extract_shorter_than_observed');
+  assert.equal(extractPlausible('x'.repeat(5000), 6000), null);
+  assert.equal(extractPlausible('짧은 답', 10), null);
+  assert.equal(extractPlausible('아무 답', 0), null);
+  assert.equal(extractPlausible('아무 답', null), null);
 });
