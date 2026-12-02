@@ -11,7 +11,7 @@
 
 import { GwError } from '../lib/contract.mjs';
 import { pageScript } from '../lib/daemon.mjs';
-import { parseModeLabel, modeSatisfied, menuConfirms, describeMode, MODELS, REASONING } from '../lib/mode.mjs';
+import { parseModeLabel, modeSatisfied, menuConfirms, effectiveSeen, describeMode, MODELS, REASONING } from '../lib/mode.mjs';
 import { treeToMarkdown } from '../lib/dom2md.mjs';
 import { answerSanity } from '../lib/answer.mjs';
 import * as P from './gemini-page.mjs';
@@ -29,7 +29,8 @@ export const GEMINI_CFG = {
     bannerSel: ['section.gem-banner-container', 'gem-banner', '[data-test-id="gem-banner"]'],
     accept: ['확인', '동의', '확인했습니다', 'OK', 'Agree', 'Got it'],
   },
-  menuMs: 2500,
+  menuMs: 4000,
+  pillWaitMs: 30000,
   appWaitMs: 20000,
   sendMs: 10000,
   modeAttempts: 3,
@@ -39,6 +40,13 @@ export const GEMINI_CFG = {
 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Reporting note: the pill label alone is versionless and carries no
+// reasoning part ("Neon"; aria: "현재 Neon 모드 사용 중"), so a mode
+// confirmed from the menu is reported via lib/mode.mjs's effectiveSeen()
+// — the verdict names what was actually verified ("4 Neon · 높음")
+// instead of the pill's partial label ("4 Neon · ?"). Confirmation logic
+// itself (modeSatisfied / menuConfirms) is unchanged.
 
 function ev(ctx, fn, arg, timeoutMs = 30000) {
   const body = `return await page.evaluate(${fn.toString()}, ${JSON.stringify(arg)});`;
@@ -66,6 +74,22 @@ async function gotoApp(ctx) {
 }
 
 async function probe(ctx) { return ev(ctx, P.gwProbe, GEMINI_CFG); }
+
+// The mode pill renders long after the editor on a cold load —
+// measured 11-17s after navigation completed (2026-12-02, two cold
+// samples; pickle-ai-gw measured the same gap at ~20s on 2026-12-01).
+// checkAuth returns the moment the editor paints, so a single
+// immediate probe reads pillText null on a healthy page. Poll for
+// the pill before anyone judges it missing.
+async function probePill(ctx) {
+  let pr = await probe(ctx);
+  const deadline = Date.now() + GEMINI_CFG.pillWaitMs;
+  while (!pr.pillText && !pr.pillAria && Date.now() < deadline) {
+    await sleep(700);
+    pr = await probe(ctx);
+  }
+  return pr;
+}
 
 export const gemini = {
   id: 'gemini',
@@ -108,30 +132,40 @@ export const gemini = {
     let attempts = 0;
     let lastSeen = null;
     let lastOptions = [];
+    let pillReloaded = false;
     while (attempts <= GEMINI_CFG.modeAttempts) {
-      const pr = await probe(ctx);
+      let pr = await probePill(ctx);
+      if (!pr.pillText && !pr.pillAria && pr.editorPresent && !pillReloaded) {
+        // Still no pill after the full wait: pickle-ai-gw measured
+        // that re-asking for the app URL re-renders the picker
+        // subtree. One reload + re-wait before the pill is called
+        // missing — the fail-closed verdict itself is unchanged.
+        pillReloaded = true;
+        try { await gotoApp(ctx); } catch { /* the re-wait below reads the outcome */ }
+        pr = await probePill(ctx);
+      }
       const seen = parseModeLabel(pr.pillText || pr.pillAria || '');
       lastSeen = seen;
       if (modeSatisfied(seen, [], ctx.want)) {
         return { attempts, describe: describeMode(seen), consent };
       }
-      const menu = await ev(ctx, P.gwOpenModeMenu, GEMINI_CFG, 20000);
+      const menu = await ev(ctx, P.gwOpenModeMenu, GEMINI_CFG, 60000);
       if (!menu.opened) {
-        throw new GwError('mode_unconfirmed', pr.pillText === null ? 'mode_button_missing' : 'mode_menu_not_opened', {
+        throw new GwError('mode_unconfirmed', menu.reason || (pr.pillText === null ? 'mode_button_missing' : 'mode_menu_not_opened'), {
           seen: pr, banner: pr.banner, consent,
         });
       }
       const rows = [...(menu.rows || []), ...(menu.subRows || [])];
       lastOptions = rows.map(r => r.text);
       if (modeSatisfied(seen, rows, ctx.want)) {
-        return { attempts, describe: describeMode(seen), consent };
+        return { attempts, describe: describeMode(effectiveSeen(seen, rows, ctx.want)), consent };
       }
       if (attempts === GEMINI_CFG.modeAttempts) break;
       const conf = menuConfirms(rows, ctx.want);
       if (!conf.model && ctx.want.model) {
         const tokens = [...MODELS[ctx.want.model].tokens].sort((a, b) => /\d/.test(b) - /\d/.test(a));
         await ev(ctx, P.gwPickRow, { cfg: GEMINI_CFG, tokens });
-        const menu2 = await ev(ctx, P.gwOpenModeMenu, GEMINI_CFG, 20000);
+        const menu2 = await ev(ctx, P.gwOpenModeMenu, GEMINI_CFG, 60000);
         rows.splice(0, rows.length, ...(menu2.rows || []), ...(menu2.subRows || []));
       }
       const conf2 = menuConfirms(rows, ctx.want);

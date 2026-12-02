@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseModeLabel, modeMatches, menuConfirms, modeSatisfied } from '../lib/mode.mjs';
+import { parseModeLabel, modeMatches, menuConfirms, modeSatisfied, effectiveSeen, describeMode } from '../lib/mode.mjs';
 
 const want = { model: '4-neon', reasoning: 'high' };
 
@@ -47,4 +47,26 @@ test('empty label parses to nulls', () => {
   const p = parseModeLabel('');
   assert.equal(p.model, null);
   assert.equal(p.reasoning, null);
+});
+
+test('effectiveSeen fills pill-missing axes from menu-confirmed rows', () => {
+  // The live pill shows only "Neon" (versionless, no reasoning part).
+  const seen = parseModeLabel('Neon');
+  const rows = [
+    { text: '심층 분석 / 4 Neon', selected: true },
+    { text: '높음 / 매우 철저함', selected: true },
+  ];
+  const eff = effectiveSeen(seen, rows, want);
+  assert.equal(eff.model, '4-neon');
+  assert.equal(eff.modelVersionless, false);
+  assert.equal(eff.reasoning, 'high');
+  assert.equal(describeMode(eff), '4 Neon · 높음');
+});
+
+test('effectiveSeen never upgrades an unconfirmed sighting', () => {
+  const seen = parseModeLabel('Neon');
+  const eff = effectiveSeen(seen, [{ text: '4 Neon', selected: false }], want);
+  assert.equal(eff.modelVersionless, true);
+  assert.equal(eff.reasoning, null);
+  assert.equal(describeMode(eff), '4 Neon · ?');
 });

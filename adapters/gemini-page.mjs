@@ -51,33 +51,45 @@ export function gwClickConsent(cfg) {
 }
 
 export async function gwOpenModeMenu(cfg) {
-  // The redesigned pill renders a beat after the editor (measured
-  // 2026-12-01: editor first, pill later) — poll for it instead of
-  // declaring mode_button_missing on the first look.
+  // The redesigned pill renders a beat after the editor — on a cold
+  // load a long beat: measured 11-17s after navigation completed
+  // (2026-12-02; pickle-ai-gw measured ~20s on 2026-12-01) while the
+  // editor paints almost immediately. Poll for cfg.pillWaitMs before
+  // calling the pill missing; the old fixed 10s window made
+  // mode_button_missing a coin flip on cold loads.
+  const vis = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
   let pill = null;
-  const pillDeadline = Date.now() + 10000;
+  const pillDeadline = Date.now() + (cfg.pillWaitMs || 10000);
   while (Date.now() < pillDeadline) {
-    pill = cfg.pillSel.map(s => document.querySelector(s)).find(Boolean);
+    const found = cfg.pillSel.flatMap(s => [...document.querySelectorAll(s)]);
+    pill = found.find(vis) || found[0] || null;
     if (pill) break;
     await new Promise(r => setTimeout(r, 250));
   }
   if (!pill) return { opened: false, reason: 'mode_button_missing', rows: [], subRows: [] };
-  pill.click();
-  const deadline = Date.now() + cfg.menuMs;
   const rowSel = cfg.menuRowSel.join(',');
-  let rows = [];
-  while (Date.now() < deadline) {
-    const els = [...document.querySelectorAll(rowSel)]
-      .filter(el => el.offsetParent !== null || el.getClientRects().length);
-    rows = els.map(el => ({
+  const readRows = () => [...document.querySelectorAll(rowSel)]
+    .filter(el => el.offsetParent !== null || el.getClientRects().length)
+    .map(el => ({
       text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
       selected: el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'
         || !!el.querySelector('[aria-checked="true"], .selected, [data-selected="true"]')
         || /✓|check/i.test(el.querySelector('mat-icon, .check')?.textContent || ''),
     })).filter(r => r.text);
-    if (rows.length) break;
-    await new Promise(r => setTimeout(r, 150));
+  let rows = [];
+  // A click that lands while the pill is still settling can be
+  // swallowed and no menu paints — click once more before giving up,
+  // and say so (mode_menu_not_opened) instead of blaming the button.
+  for (let clickTry = 0; clickTry < 2 && !rows.length; clickTry++) {
+    pill.click();
+    const deadline = Date.now() + cfg.menuMs;
+    while (Date.now() < deadline) {
+      rows = readRows();
+      if (rows.length) break;
+      await new Promise(r => setTimeout(r, 150));
+    }
   }
+  if (!rows.length) return { opened: false, reason: 'mode_menu_not_opened', rows: [], subRows: [] };
   // Reasoning may live behind a submenu trigger (e.g. '사고 수준').
   let subRows = [];
   const trigger = [...document.querySelectorAll(rowSel)].find(el =>
