@@ -224,3 +224,109 @@ export function gwClickSend(cfg) {
   btn.click();
   return true;
 }
+
+export function gwLocation(cfg) {
+  return { url: location.href };
+}
+
+// --- Chat cleanup (2026-12-03) -------------------------------------
+// Selectors and mechanics follow OUR live measurements of
+// SIDE-NAVIGATION-V2 (gemini-chat-cleanup skill, 2026-12-03), not any
+// other build's: the actions menu is
+// .mat-mdc-menu-panel.conversation-actions-menu and its delete entry
+// is button[data-test-id="delete-button"]; gem-popover-menu is an
+// empty shell in this UI and must NOT be selected. All functions are
+// synchronous on purpose: with a menu or dialog open, in-page async
+// polling starves and times out — the Node side orchestrates waits
+// between these small clicks.
+
+export function gwChatSidebarIds(cfg) {
+  // The list is virtualized; the newest conversations render at the
+  // top. Scroll the list container back to the top, then collect the
+  // conversation ids currently rendered.
+  const nav = document.querySelector('side-navigation, [data-test-id="side-navigation"], nav');
+  if (nav) {
+    const scrollables = [nav, ...nav.querySelectorAll('*')]
+      .filter(el => el.scrollHeight > el.clientHeight + 4);
+    if (scrollables.length) scrollables[0].scrollTop = 0;
+  }
+  const ids = [];
+  for (const a of document.querySelectorAll(cfg.chatRowLinkSel)) {
+    const m = /\/app\/([A-Za-z0-9_-]+)/.exec(a.getAttribute('href') || '');
+    if (m && !ids.includes(m[1])) ids.push(m[1]);
+  }
+  return { ids };
+}
+
+export function gwChatRowAction(arg) {
+  const { cfg, id } = arg;
+  const anchors = [...document.querySelectorAll(cfg.chatRowLinkSel)];
+  const a = anchors.find(x => {
+    const m = /\/app\/([A-Za-z0-9_-]+)/.exec(x.getAttribute('href') || '');
+    return m && m[1] === id;
+  });
+  if (!a) return { found: false, clicked: false, reason: 'row_missing', labels: [] };
+  // Climb to the row container (the first ancestor holding buttons).
+  let row = a;
+  for (let i = 0; i < 8 && row.parentElement; i++) {
+    row = row.parentElement;
+    if (row.querySelectorAll('button').length) break;
+  }
+  // The ⋯ button reveals on hover; a coordinate click does not open
+  // this menu at all (2026-12-03) — hover by events, click in-page.
+  row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+  row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+  const btns = [...row.querySelectorAll('button')];
+  const score = (b) => {
+    const s = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('data-test-id') || ''} ${b.textContent || ''}`;
+    if (/옵션|더보기|more options|more_vert|action|menu/i.test(s)) return 2;
+    if (/⋯|\.\.\./.test(s)) return 1;
+    return 0;
+  };
+  btns.sort((x, y) => score(y) - score(x));
+  const labels = btns.map(b => (b.getAttribute('aria-label') || b.textContent || '').trim()).filter(Boolean);
+  if (!btns.length) return { found: true, clicked: false, reason: 'no_button', labels };
+  btns[0].click();
+  return { found: true, clicked: true, reason: null, labels };
+}
+
+export function gwChatMenuState(cfg) {
+  const panel = document.querySelector(cfg.chatMenuPanelSel);
+  if (!panel) return { open: false, deletePresent: false, sample: null };
+  return {
+    open: true,
+    deletePresent: !!panel.querySelector(cfg.chatDeleteBtnSel),
+    sample: (panel.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+  };
+}
+
+export function gwChatClickDelete(cfg) {
+  const panel = document.querySelector(cfg.chatMenuPanelSel);
+  const del = panel && panel.querySelector(cfg.chatDeleteBtnSel);
+  if (!del) return { clicked: false };
+  del.click();
+  return { clicked: true };
+}
+
+export function gwChatConfirmState(cfg) {
+  const dlg = document.querySelector(cfg.chatDialogSel);
+  if (!dlg) return { open: false, labels: [], hasDelete: false };
+  const labels = [...dlg.querySelectorAll('button')]
+    .map(b => (b.innerText || b.textContent || '').trim()).filter(Boolean);
+  return { open: true, labels, hasDelete: labels.some(t => t === '삭제' || t === 'Delete') };
+}
+
+export function gwChatClickConfirm(cfg) {
+  const dlg = document.querySelector(cfg.chatDialogSel);
+  if (!dlg) return { clicked: false, reason: 'no_dialog' };
+  // Only an exact '삭제'/'Delete' label may be pressed — a dialog
+  // offering anything else (share, archive, ...) is left alone
+  // (gemini-chat-cleanup skill stop rule).
+  const btn = [...dlg.querySelectorAll('button')].find(b => {
+    const t = (b.innerText || b.textContent || '').trim();
+    return t === '삭제' || t === 'Delete';
+  });
+  if (!btn) return { clicked: false, reason: 'no_delete_label' };
+  btn.click();
+  return { clicked: true, reason: null };
+}

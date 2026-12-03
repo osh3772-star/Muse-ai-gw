@@ -14,6 +14,7 @@ import { pageScript } from '../lib/daemon.mjs';
 import { parseModeLabel, modeSatisfied, menuConfirms, effectiveSeen, describeMode, MODELS, REASONING } from '../lib/mode.mjs';
 import { treeToMarkdown } from '../lib/dom2md.mjs';
 import { answerSanity, extractPlausible } from '../lib/answer.mjs';
+import { noteStartChat, noteSeenChat, cleanupPlan, cleanupOutcome } from '../lib/chats.mjs';
 import * as P from './gemini-page.mjs';
 
 export const GEMINI_CFG = {
@@ -34,6 +35,19 @@ export const GEMINI_CFG = {
   appWaitMs: 20000,
   gotoRetries: 2,
   gotoReadyPollMs: 8000,
+  // Chat cleanup (2026-12-03, our SIDE-NAVIGATION-V2 measurements —
+  // see gemini-page.mjs): the actions-menu panel and its delete
+  // button. gem-popover-menu is an empty shell in this UI and is
+  // deliberately absent.
+  chatRowLinkSel: 'a[href*="/app/"]',
+  chatMenuPanelSel: '.mat-mdc-menu-panel.conversation-actions-menu',
+  chatDeleteBtnSel: 'button[data-test-id="delete-button"]',
+  chatDialogSel: '[role="dialog"], .mat-mdc-dialog-container, mat-dialog-container',
+  chatPollMs: 300,
+  chatMenuWaitMs: 2500,
+  chatConfirmWaitMs: 2500,
+  chatGoneWaitMs: 3000,
+  chatOpenAttempts: 3,
   // Send-observation window: how long submitPrompt watches for the
   // turn to register before declaring send_not_observed (it never
   // re-sends either way). 10s proved too tight on a slow app day
@@ -122,6 +136,22 @@ async function gotoApp(ctx) {
 
 async function probe(ctx) { return ev(ctx, P.gwProbe, GEMINI_CFG); }
 
+// Chat tracking helpers (2026-12-03): best-effort URL reads feeding
+// lib/chats.mjs. A failed read never disturbs the ask flow.
+async function noteStartNow(ctx) {
+  try {
+    const loc = await ev(ctx, P.gwLocation, GEMINI_CFG);
+    noteStartChat(ctx.chatTracker, loc && loc.url);
+  } catch { /* best-effort */ }
+}
+
+async function noteSeenNow(ctx) {
+  try {
+    const loc = await ev(ctx, P.gwLocation, GEMINI_CFG);
+    noteSeenChat(ctx.chatTracker, loc && loc.url);
+  } catch { /* best-effort */ }
+}
+
 // The mode pill renders long after the editor on a cold load —
 // measured 11-17s after navigation completed (2026-12-02, two cold
 // samples; pickle-ai-gw measured the same gap at ~20s on 2026-12-01).
@@ -156,7 +186,14 @@ export const gemini = {
           url: last.url, next_action: 'check_network_or_proxy',
         });
       }
-      if (last.editorPresent) { ctx.probe = last; return; }
+      if (last.editorPresent) {
+        ctx.probe = last;
+        // Chat tracking (2026-12-03): whatever conversation is open
+        // before this run submits anything is a pre-existing chat —
+        // cleanup must never select it.
+        noteStartChat(ctx.chatTracker, last.url);
+        return;
+      }
       if (last.loginFormPresent) break;
       await sleep(700);
     }
@@ -228,6 +265,9 @@ export const gemini = {
   },
 
   async submitPrompt(ctx) {
+    // Last start-note before anything is sent: the conversation (if
+    // any) this page is sitting in now predates the run's submit.
+    await noteStartNow(ctx);
     const before = await ev(ctx, P.gwSendState, GEMINI_CFG);
     const focused = await ev(ctx, P.gwFocusEditor, GEMINI_CFG);
     if (!focused) throw new GwError('script_failed', 'editor_not_found');
@@ -329,6 +369,7 @@ export const gemini = {
       const beforeTurns = submitted && typeof submitted.beforeTurns === 'number' ? submitted.beforeTurns : null;
       if (beforeTurns !== null && st.turns <= beforeTurns && st.lastLen === 0 && !st.stopVisible
           && Date.now() - lastChangeAt >= droppedMs) {
+        await noteSeenNow(ctx);
         throw new GwError('timeout', 'response_timeout', {
           dropped: 1, turns: st.turns, lastLen: st.lastLen, partialText: null,
         });
@@ -340,12 +381,28 @@ export const gemini = {
       const r = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
       partialText = r && r.tree ? treeToMarkdown(r.tree) : null;
     } catch { /* partial is best-effort */ }
+    await noteSeenNow(ctx);
+    // The detail carries what the recovery ladder needs to recognize
+    // an EMPTY generation (lib/ladder.mjs): no text ever arrived
+    // (lastLen), whether generation was still running at the last
+    // sample (stopVisible), and how far the turn count moved from
+    // the pre-send count (turns vs beforeTurns).
     throw new GwError('timeout', 'completion_timeout', {
-      partialText, turns: lastState ? lastState.turns : null, lastLen,
+      partialText,
+      turns: lastState ? lastState.turns : null,
+      lastLen,
+      stopVisible: lastState ? !!lastState.stopVisible : null,
+      beforeTurns: submitted && typeof submitted.beforeTurns === 'number' ? submitted.beforeTurns : null,
     });
   },
 
   async extractMarkdown(ctx, done) {
+    // The conversation this answer lives in was created by this run
+    // (or continued — noteSeenChat respects the start set either
+    // way). Noted BEFORE the sanity checks so an error-card chat is
+    // tracked too: it is still a chat this run created, and the user
+    // ruled error-card-only GW chats deletion targets (2026-12-03).
+    await noteSeenNow(ctx);
     const r = await ev(ctx, P.gwSerializeLast, GEMINI_CFG);
     if (!r || !r.tree) {
       throw new GwError('empty_response', 'no_response_element', { outside: r ? r.outside : undefined });
@@ -373,5 +430,96 @@ export const gemini = {
       throw new GwError('empty_response', implausible, { chars: md.length, observed: done ? done.lastLen : null });
     }
     return md;
+  },
+
+  // Chat cleanup (2026-12-03): delete ONLY the conversations this
+  // run created (ctx.chatTracker's created set — see lib/chats.mjs).
+  // Runs at the end of the ask, success or failure; the CLI keeps the
+  // ask's own verdict and exit code whatever happens here and only
+  // reports the outcome. Mechanics follow our 2026-12-03 live
+  // measurements: in-page clicks (coordinate clicks never open the
+  // ⋯ menu), synchronous page functions with Node-side waits (async
+  // in-page polling starves while a menu/dialog is open), up to 3
+  // ⋯-open attempts per chat, and deletion believed only after a
+  // reload + re-collection shows the id gone (the virtualized
+  // sidebar both fakes "gone" and serves cached lists).
+  async cleanupChats(ctx) {
+    const t = ctx.chatTracker;
+    if (!t) return { status: 'skipped_none', deleted: 0, failed: [] };
+    // Pre-cleanup re-read: a chat created at the very end of the run
+    // may be visible only in the tab's current URL — read it once
+    // more before planning (behavior adopted from pickle-ai-gw's
+    // chat_cleanup_pre follow-up, re-implemented here).
+    await noteSeenNow(ctx);
+    const plan = cleanupPlan(t);
+    if (plan.status !== 'pending') return { status: plan.status, deleted: 0, failed: [] };
+    const attemptFailed = [];
+    for (const id of plan.ids) {
+      const ok = await this.deleteChatOnce(ctx, id).catch(() => false);
+      if (!ok) attemptFailed.push(id);
+    }
+    try {
+      await gotoApp(ctx);
+      await sleep(600);
+      const after = await ev(ctx, P.gwChatSidebarIds, GEMINI_CFG);
+      const out = cleanupOutcome(plan.ids, (after && after.ids) || []);
+      return { status: out.status, deleted: out.deleted, failed: out.failed };
+    } catch {
+      // No ground truth available — fall back to the click attempts.
+      const deleted = plan.ids.length - attemptFailed.length;
+      return {
+        status: deleted === plan.ids.length ? 'deleted' : (deleted > 0 ? 'partial' : 'failed'),
+        deleted, failed: attemptFailed,
+      };
+    }
+  },
+
+  // One chat: open its ⋯ menu, click delete, confirm the dialog,
+  // then watch the row leave the rendered list. Returns true when
+  // the row is gone from the DOM list (final truth is the caller's
+  // reload + re-collection, not this).
+  async deleteChatOnce(ctx, id) {
+    const cfg = GEMINI_CFG;
+    for (let attempt = 0; attempt < cfg.chatOpenAttempts; attempt++) {
+      if (attempt > 0) {
+        // Re-collect (scrolls the list to the top) before retrying —
+        // a late-rendering row may simply not have been there.
+        try { await ev(ctx, P.gwChatSidebarIds, cfg); } catch { /* retry anyway */ }
+        await sleep(cfg.chatPollMs);
+      }
+      const act = await ev(ctx, P.gwChatRowAction, { cfg, id });
+      if (!act || !act.clicked) continue;
+      let menu = null;
+      const menuDl = Date.now() + cfg.chatMenuWaitMs;
+      while (Date.now() < menuDl) {
+        menu = await ev(ctx, P.gwChatMenuState, cfg);
+        if (menu.open && menu.deletePresent) break;
+        await sleep(cfg.chatPollMs);
+      }
+      if (!menu || !menu.open || !menu.deletePresent) continue;
+      const dc = await ev(ctx, P.gwChatClickDelete, cfg);
+      if (!dc || !dc.clicked) continue;
+      let conf = null;
+      const confDl = Date.now() + cfg.chatConfirmWaitMs;
+      while (Date.now() < confDl) {
+        conf = await ev(ctx, P.gwChatConfirmState, cfg);
+        if (conf.open) break;
+        await sleep(cfg.chatPollMs);
+      }
+      if (conf && conf.open) {
+        // A dialog without an exact '삭제' button is never pressed —
+        // it is offering some other action (skill stop rule).
+        if (!conf.hasDelete) return false;
+        const cc = await ev(ctx, P.gwChatClickConfirm, cfg);
+        if (!cc || !cc.clicked) return false;
+      }
+      const goneDl = Date.now() + cfg.chatGoneWaitMs;
+      while (Date.now() < goneDl) {
+        const list = await ev(ctx, P.gwChatSidebarIds, cfg);
+        if (list && !(list.ids || []).includes(id)) return true;
+        await sleep(cfg.chatPollMs);
+      }
+    }
+    return false;
   },
 };

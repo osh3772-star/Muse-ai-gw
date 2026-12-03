@@ -31,3 +31,8 @@ test('full ask parses', () => {
   assert.equal(o.newChat, true);
   assert.equal(o.keepAlive, true);
 });
+
+test('--keep-chat defaults off and parses on', () => {
+  assert.equal(parseArgs(['ask', '-p', 'x']).keepChat, false);
+  assert.equal(parseArgs(['ask', '-p', 'x', '--keep-chat']).keepChat, true);
+});

@@ -38,3 +38,32 @@ test('exit codes follow chain.sh / vault-match semantics', () => {
   assert.equal(exitFor('unreachable'), 1);
   assert.equal(exitFor('nonsense_status'), 1);
 });
+
+test('ladder and cleanup fields ride the verdict line and json', () => {
+  const r = {
+    status: 'ok', provider: 'gemini', model: '4-hydrogen', reasoning: 'low', ms: 9000,
+    recovered: 1, tries: 4, fallback: 'hydrogen', chars: 10, out: '/tmp/b.md',
+    detail: { cleanup: 'deleted', deleted: 2 },
+  };
+  const line = formatVerdict(r);
+  assert.match(line, /recovered=1/);
+  assert.match(line, /tries=4/);
+  assert.match(line, /fallback=hydrogen/);
+  assert.match(line, /cleanup=deleted/);
+  assert.match(line, /deleted=2/);
+  const o = verdictObject(r);
+  assert.equal(o.recovered, 1);
+  assert.equal(o.tries, 4);
+  assert.equal(o.fallback, 'hydrogen');
+});
+
+test('plain verdicts gain no ladder fields', () => {
+  const line = formatVerdict({ status: 'ok', provider: 'gemini', model: '4-neon', reasoning: 'high', ms: 1000, chars: 3 });
+  assert.ok(!line.includes('recovered='));
+  assert.ok(!line.includes('tries='));
+  assert.ok(!line.includes('fallback='));
+  const o = verdictObject({ status: 'ok' });
+  assert.equal(o.recovered, null);
+  assert.equal(o.tries, null);
+  assert.equal(o.fallback, null);
+});

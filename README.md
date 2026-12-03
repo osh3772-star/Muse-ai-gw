@@ -46,10 +46,19 @@ cd ~/workspace/muse-ai-gw
 ./bin/muse-ai-gw ask --provider chatgpt -p x   # unsupported_yet (스켈레톤)
 ```
 
-주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon`, `--reasoning high|standard|low|auto`,
+주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon|4-hydrogen`, `--reasoning high|standard|low|auto`,
 `-p/--prompt`, `-f/--prompt-file`(`-` = stdin), `-o/--out`, `--json`, `--stdout`,
 `--state-dir`(기본: 울트라 state dir), `--timeout <초>`(기본 180), `--keep-alive`, `--new-chat`,
-`--lock-dir`, `--space`.
+`--keep-chat`(실행이 만든 대화를 지우지 않음 — 기본은 종료 시 자동 삭제), `--lock-dir`, `--space`.
+
+복구 사다리 (2026-12-03, 피클 5차 G3): 앱 오류 카드가 오면 새 대화 같은 모드 1회 →
+사고 수준 낮음 1회 → 모델 4 Hydrogen(낮음 고정) 1회 순으로 자동 복구하고, 빈 생성도
+낮음 1회로 복구한다. 판정 줄에 `recovered·tries·fallback`이 붙는다. 전송 유실
+(response_timeout)은 복구 대상이 아니다(보류된 reask 계열). 끄려면
+`AI_GW_NO_RECOVER=1`, 폴백만 끄려면 `AI_GW_NO_FALLBACK=1`.
+대화 정리 (G5): 실행 시작 시점의 대화는 절대 지우지 않고, 그 실행이 새로 만든
+대화만 종료 시 지운다. 실패해도 ask 판정·종료 코드는 유지되고 `cleanup=`으로만
+표기된다. pill이 사고 수준 표기를 생략하면 '낮음'으로 읽되 메뉴 확인을 거친다 (G4).
 
 환경 변수: `MUSE_AI_GW_STATE_DIR`, `MUSE_AI_GW_OUT_DIR`, `MUSE_AI_GW_LOCK_DIR`,
 `MUSE_AI_GW_POLL_MS`(기본 700), `MUSE_AI_GW_STABLE_MS`(기본 1500), `MUSE_AI_GW_NODE`.
